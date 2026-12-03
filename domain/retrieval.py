@@ -70,39 +70,51 @@ def clearance(conn, item, session, badge, need):
     return calibrations.usable(conn,item,session["lesson_day"], need.precision)
 
 
-def scan(conn, body, _role):
-    need = Need.read(body)
-    session,badge = teaching.scope(conn, body["lesson"])
-    desired = set(teaching.needs(conn,session))
-    lexical = lexical_hits(conn,need.words)
-    functional = coverage_hits(conn,desired)
+def rank_candidates(conn, session, badge, need):
+    """Score every currently free, clearance-passing tool for one lesson need."""
+    desired = set(teaching.needs(conn, session))
+    lexical = lexical_hits(conn, need.words)
+    functional = coverage_hits(conn, desired)
     choices, unavailable = [], []
     for key in sorted(lexical.keys() | functional.keys()):
-        tool = catalog.entry(conn,key)
-        card, reason = clearance(conn,tool,session,badge,need)
-        if card is None or occupied(conn,key):
-            unavailable.append({"tool": key,"reason": reason or "physical tool already assigned"})
+        tool = catalog.entry(conn, key)
+        card, reason = clearance(conn, tool, session, badge, need)
+        if card is None or occupied(conn, key):
+            unavailable.append({"tool": key, "reason": reason or "physical tool already assigned"})
             continue
-        lex, features = lexical.get(key,0), functional.get(key,0)
+        lex, features = lexical.get(key, 0), functional.get(key, 0)
         closeness = (need.upper - need.lower) / (tool["high_mm"] - tool["low_mm"])
-        stability = 1 - min(1,card["largest_error"] / need.precision)
-        score = round(min(lex,5) * .47 + features * 2.2 + closeness * .42 + stability * .31,7)
-        choices.append({"tool": key,"title":tool["title"],"tray":tool["tray"],"score":score,
-                        "text_score":round(lex,7),"feature_score":features,"calibration":card["card"],
-                        "revision":tool["revision"]})
-    choices.sort(key=lambda row: (-row["score"],row["tool"]))
-    visible = choices[:need.limit]
+        stability = 1 - min(1, card["largest_error"] / need.precision)
+        score = round(min(lex, 5) * .47 + features * 2.2 + closeness * .42 + stability * .31, 7)
+        choices.append({"tool": key, "title": tool["title"], "tray": tool["tray"], "score": score,
+                        "text_score": round(lex, 7), "feature_score": features,
+                        "calibration": card["card"], "revision": tool["revision"]})
+    choices.sort(key=lambda row: (-row["score"], row["tool"]))
+    return choices, unavailable
+
+
+def persist_sheet(conn, session, badge, need, visible):
     sheet = conn.execute(
         "INSERT INTO search_sheets(lesson,lesson_revision,badge_revision,query,lower_mm,upper_mm,precision_mm)"
         " VALUES(?,?,?,?,?,?,?)",
-        (session["code"],session["revision"],badge["revision"],need.query,need.lower,need.upper,need.precision),
+        (session["code"], session["revision"], badge["revision"], need.query,
+         need.lower, need.upper, need.precision),
     ).lastrowid
     conn.executemany(
         "INSERT INTO sheet_choices VALUES(?,?,?,?,?,?,?,?)",
-        [(sheet,row["tool"],row["revision"],row["calibration"],row["score"],row["text_score"],
-          row["feature_score"],index) for index,row in enumerate(visible,1)],
+        [(sheet, row["tool"], row["revision"], row["calibration"], row["score"], row["text_score"],
+          row["feature_score"], index) for index, row in enumerate(visible, 1)],
     )
-    return {"sheet":sheet,"lesson":session["code"],"choices":visible,"unavailable":unavailable[:20]}
+    return sheet
+
+
+def scan(conn, body, _role):
+    need = Need.read(body)
+    session, badge = teaching.scope(conn, body["lesson"])
+    choices, unavailable = rank_candidates(conn, session, badge, need)
+    visible = choices[:need.limit]
+    sheet = persist_sheet(conn, session, badge, need, visible)
+    return {"sheet": sheet, "lesson": session["code"], "choices": visible, "unavailable": unavailable[:20]}
 
 
 def proof(conn, number, item):
